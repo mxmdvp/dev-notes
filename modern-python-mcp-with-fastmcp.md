@@ -1,8 +1,8 @@
 # Building a Modern Python MCP Server with FastMCP
 
 > A practical, production-minded guide for junior Python developers  
-> Updated: 2026-08-25  
-> Main examples: Python 3.11+ and FastMCP 3.4.7 (latest stable at the time of writing)
+> Updated: 2026-08-26  
+> Main examples: Python 3.11+ and `fastmcp==4.0.0b3` (beta)
 
 ## What you will learn
 
@@ -16,11 +16,13 @@ By the end of this guide, you will understand:
 - how to use async I/O, lifespan-managed connections, logging, progress, and errors;
 - how to choose between STDIO and Streamable HTTP;
 - how to secure and deploy a remote MCP server;
+- how FastMCP 4 serves both modern sessionless and older handshake-era clients;
+- which FastMCP 4 features currently work with Qwen Code;
 - what to check before calling the server production-ready.
 
 The worked example is a category-tree server. It is deliberately realistic: several trees exist, each can contain thousands of categories, and clients must navigate or search without loading the entire hierarchy into an LLM context.
 
-The complete example and its tests were executed against Python 3.12 and `fastmcp==3.4.7` while this guide was prepared.
+The complete example and its tests were executed against Python 3.12 and `fastmcp==4.0.0b3` while this guide was prepared.
 
 ## 1. The mental model
 
@@ -72,23 +74,64 @@ MCP adapter -> application/service layer -> repository/API client -> backend
 
 The MCP function should validate protocol-facing input, call domain code, translate domain errors into useful MCP errors, and return a compact result. It should not become a second copy of all your business rules.
 
-## 2. Version choice in August 2026
+## 2. Why this guide uses FastMCP 4
 
-At the time of writing:
+At the time of writing, FastMCP 4 is available as the `4.0.0b3` prerelease. This guide deliberately uses it because it is the current FastMCP architecture and supports the MCP `2026-07-28` protocol while continuing to serve older clients.
 
-- the latest stable FastMCP line is **3.4.x**;
-- **FastMCP 4.0** is a prerelease (`4.0.0b3`);
-- FastMCP 4 adds support for the newer sessionless MCP protocol era and removes or changes some older push-style features.
-
-For a junior developer building a production service, this guide recommends an exact stable pin:
+Pin it exactly:
 
 ```toml
-fastmcp == 3.4.7
+fastmcp == 4.0.0b3
 ```
 
-Use FastMCP 4 beta only when you have a specific need for its new protocol behavior and can accept prerelease changes. The core decorators in this guide are intentionally ordinary and close to the shared v3/v4 API.
+Do not silently turn that into `fastmcp>=4` or an unbounded prerelease range. FastMCP 4 is still beta, and FastMCP’s release policy permits some breaking changes as the protocol evolves. Commit `uv.lock`, review release notes before every upgrade, and keep a tested rollback version.
 
-FastMCP’s own release policy warns that MCP evolution can require breaking changes even in minor releases, so exact production pins are safer than `fastmcp>=3`. Check the current [installation page](https://gofastmcp.com/getting-started/installation), [changelog](https://gofastmcp.com/changelog), and [upgrade guide](https://gofastmcp.com/getting-started/upgrading/from-fastmcp-3) before upgrading.
+### 2.1 What FastMCP 4 changes
+
+FastMCP 4 is built on the MCP Python SDK v2. Its most important changes are:
+
+- one server can negotiate both the modern sessionless `2026-07-28` era and earlier handshake/session eras;
+- Python protocol-object fields are now snake_case, such as `mime_type`, `input_schema`, `structured_content`, and `is_error`;
+- tools can implement modern multi-round-trip input through `InputRequiredResult`;
+- application state can be explicit through `UserSession` or `SessionId` instead of relying on a transport session;
+- background work is supplied by the separately installed tasks extension;
+- extensions, response caching, routing headers, and enterprise identity have first-class APIs;
+- server-initiated `ctx.sample()`, `ctx.sample_step()`, and `ctx.list_roots()` are removed;
+- legacy `ctx.elicit()` works only on handshake-era connections; modern connections use a returned input request instead.
+
+Most ordinary `@mcp.tool`, `@mcp.resource`, `@mcp.prompt`, `Context`, authentication, and in-memory client code remains familiar. The official [What’s New in FastMCP 4](https://gofastmcp.com/getting-started/whats-new) and [FastMCP 3 upgrade guide](https://gofastmcp.com/getting-started/upgrading/from-fastmcp-3) explain the full compatibility boundary.
+
+### 2.2 Server version and client capability are different
+
+Installing FastMCP 4 does not upgrade the MCP host that connects to it. FastMCP negotiates the best protocol both sides support:
+
+```mermaid
+flowchart TD
+    C{"Client capability"}
+    C -->|"MCP 2026-07-28"| M["Modern sessionless path"]
+    C -->|"Earlier MCP"| L["Handshake compatibility path"]
+    M --> S["Same FastMCP 4 server"]
+    L --> S
+```
+
+Therefore, expose your essential functionality through broadly supported tools, resources, and prompts. Treat MRTR, Apps/UI, tasks, cache hints, and other extensions as capability-negotiated enhancements rather than mandatory behavior unless you control every client.
+
+### 2.3 Qwen Code compatibility
+
+Qwen Code supports ordinary MCP tool discovery and calls, resources, prompts, STDIO, SSE, and Streamable HTTP. However, as of 2026-08-26, its current client is not yet compatible with the new MCP `2026-07-28` feature set. The work is tracked in [Qwen Code issue #8968](https://github.com/QwenLM/qwen-code/issues/8968).
+
+| Capability | FastMCP 4 server | Qwen Code currently |
+| --- | --- | --- |
+| Standard tools | Yes | Yes |
+| Resources and prompts | Yes | Yes, although tools are its primary interface |
+| STDIO and Streamable HTTP | Yes | Yes |
+| Older handshake-era MCP | Yes | Yes |
+| Sessionless `2026-07-28` | Yes | No |
+| `InputRequiredResult` / MRTR | Yes | No |
+| MCP Apps/UI | Yes | No |
+| Tasks and newer extensions | Yes, when installed/configured | Do not depend on them yet |
+
+This is still a good combination for the category-tree server in this guide. Qwen Code connects through FastMCP 4’s compatibility path and can use `list_trees`, `get_tree_roots`, `get_subtree`, `get_category`, and `search_categories`. Do not make a v4-only interaction the only path to a required operation.
 
 ## 3. Design the MCP interface before writing code
 
@@ -171,9 +214,9 @@ This guide uses [uv](https://docs.astral.sh/uv/) for Python and dependency manag
 mkdir category-mcp
 cd category-mcp
 uv init --package
-uv add "fastmcp==3.4.7"
-uv add --dev "pytest>=8,<9" "pytest-asyncio>=0.24,<2"
 ```
+
+Because FastMCP 4 is a prerelease and `fastmcp-slim` is a transitive prerelease dependency, declare both the direct pin and uv constraint in `pyproject.toml` rather than enabling prereleases for the whole dependency graph.
 
 A useful small-project layout is:
 
@@ -197,7 +240,7 @@ version = "0.1.0"
 description = "MCP server for navigating category trees"
 requires-python = ">=3.11"
 dependencies = [
-    "fastmcp==3.4.7",
+    "fastmcp==4.0.0b3",
 ]
 
 [project.scripts]
@@ -216,7 +259,21 @@ build-backend = "hatchling.build"
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+
+[tool.uv]
+constraint-dependencies = [
+    "fastmcp-slim==4.0.0b3",
+]
 ```
+
+Then resolve and install the exact graph:
+
+```bash
+uv lock
+uv sync
+```
+
+FastMCP 4 requires Pydantic 2.12 or newer. If you mount it in FastAPI, use a FastAPI version compatible with Starlette 1.x; the FastMCP upgrade guide identifies FastAPI 0.133.0 as the first version accepting that dependency floor.
 
 Run these checks after creating the environment:
 
@@ -599,7 +656,7 @@ Descriptions should explain when to call the tool, valid identifiers, important 
 
 ### 7.3 Return models produce structured output
 
-Pydantic return models let FastMCP create and validate an output schema. Clients receive machine-readable `structuredContent` plus traditional content for compatibility. This is much more reliable than returning prose such as:
+Pydantic return models let FastMCP create and validate an output schema. On the wire, clients receive machine-readable `structuredContent` plus traditional content for compatibility; in FastMCP 4 Python code, read it as `result.structured_content`. This is much more reliable than returning prose such as:
 
 ```text
 I found three categories. The first one is...
@@ -637,7 +694,7 @@ Use `async def` when the tool awaits async I/O, such as:
 - async file or object-storage APIs;
 - queues or other network services.
 
-Use normal `def` for small calculations or synchronous libraries. In FastMCP 3, synchronous tools normally run in a thread pool, preventing one blocking call from freezing the main event loop. Async I/O is still more efficient at high concurrency.
+Use normal `def` for small calculations or synchronous libraries. FastMCP normally dispatches synchronous tools without blocking the main event loop. Async I/O is still more efficient at high concurrency.
 
 Never call blocking `requests.get()` or a synchronous database driver directly inside `async def`; it blocks the event loop. Use an async library, or keep the whole tool synchronous so FastMCP can dispatch it appropriately.
 
@@ -722,6 +779,61 @@ Use context for:
 - eliciting structured user input when the connected client supports it.
 
 Do not rely on every MCP host displaying logs, progress, prompts, resources, or elicitation in the same way. Test against the actual clients you plan to support and provide a non-interactive fallback when it matters.
+
+### 9.1 Request state is not persistent session state
+
+In the modern protocol, each request is independent. Values stored with `ctx.set_state()` are available only while that request is being processed. They do not become conversation memory and are not available to the next tool call.
+
+When an authenticated application genuinely needs state across calls, FastMCP 4 provides explicit session dependencies:
+
+```python
+from fastmcp import FastMCP
+from fastmcp.server.sessions import UserSession
+
+mcp = FastMCP("Category Catalog")
+
+
+@mcp.tool
+async def remember_active_tree(
+    tree_id: str,
+    session: UserSession,
+) -> dict[str, str]:
+    await session.set("active_tree_id", tree_id)
+    return {"active_tree_id": tree_id}
+```
+
+`UserSession` is injected and does not appear in the tool schema. For authenticated HTTP requests, it is bound to the caller’s identity. A production multi-replica deployment needs an appropriate shared store rather than process-local persistence.
+
+Do not add server-side memory merely because the model sometimes forgets a tree ID. Explicit parameters generally produce more predictable, auditable behavior. Use persistent session state only when the product actually needs it.
+
+### 9.2 Interactive tools differ by protocol era
+
+FastMCP 4 supports two incompatible interaction shapes:
+
+| Interaction | Protocol era | How it works |
+| --- | --- | --- |
+| `await ctx.elicit(..., response_type=...)` | Handshake-era MCP | The running tool calls back into the connected client |
+| Return `InputRequiredResult` | MCP `2026-07-28` | The request finishes; the client collects input and calls the tool again with responses |
+
+The second form is called a multi-round-trip request, or MRTR. It is better suited to sessionless HTTP because the server does not keep one request open while waiting for a human. In a multi-replica deployment, configure FastMCP’s request-state security with the same secret key on every replica so a later round can be verified anywhere.
+
+Do not use `ctx.elicit()` as if it were transport-independent: it raises on modern `2026-07-28` connections. Conversely, an `InputRequiredResult` requires a modern client that understands MRTR.
+
+For the category server and Qwen Code, prefer an explicit portable workflow:
+
+1. `preview_category_move(...)` returns the planned change and warnings.
+2. The host/user reviews it.
+3. `apply_category_move(..., expected_version=...)` performs the write.
+
+Qwen Code does not currently support MRTR, so this two-tool design works more reliably than making `InputRequiredResult` mandatory. See FastMCP’s [elicitation documentation](https://gofastmcp.com/servers/elicitation) before adding protocol-specific interaction.
+
+### 9.3 Removed server-to-client calls
+
+FastMCP 4 removes `ctx.sample()`, `ctx.sample_step()`, and `ctx.list_roots()`. The modern sessionless protocol has no persistent server-to-client backchannel for these calls.
+
+- If your server owns an LLM API key, call that model directly as an ordinary backend dependency.
+- If using the caller’s model is essential, use a modern MRTR sampling request and require a compatible client.
+- If neither is acceptable, keep that capability outside the server or remain on a compatible older stack until the target client supports the replacement.
 
 ## 10. Errors that an LLM can recover from
 
@@ -819,7 +931,7 @@ async def test_calls_tool_and_reads_resource(client: Client):
     )
 
     assert result.structured_content["name"] == "Mobile phones"
-    assert resource[0].mimeType == "application/json"
+    assert resource[0].mime_type == "application/json"
     payload = json.loads(resource[0].text)
     assert payload["attributes"]["warranty"] == "required"
 
@@ -858,6 +970,12 @@ At minimum, cover:
 - client-specific smoke tests for every supported host.
 
 Snapshot testing tool schemas can be valuable because a seemingly harmless type-hint or docstring change can alter what the LLM sees. Review snapshot updates rather than accepting them automatically.
+
+FastMCP 4 temporarily bridges common camelCase Python attributes to their new snake_case names, but each bridged read warns and the compatibility layer will eventually be removed. Test the native v4 API in CI:
+
+```bash
+FASTMCP_MCP_CAMELCASE_COMPAT=false uv run pytest -q
+```
 
 The official [FastMCP testing guide](https://gofastmcp.com/servers/testing) uses the same in-memory `Client` pattern.
 
@@ -930,6 +1048,8 @@ If the model repeatedly makes the same mistake, improve names, descriptions, sch
 | Streamable HTTP | Remote, shared service | Network endpoint, authentication, TLS, multi-client access, load balancing concerns |
 | SSE | Legacy compatibility only | Deprecated/legacy; do not choose for a new server unless a client requires it |
 
+Transport and protocol era are related but not identical. An HTTP endpoint can serve both modern sessionless requests and older handshake/session requests. FastMCP 4 negotiates the best mutual protocol rather than forcing every client onto `2026-07-28`.
+
 ### 13.1 STDIO
 
 The default call is enough:
@@ -987,6 +1107,20 @@ http://127.0.0.1:8000/mcp
 ```
 
 Bind to `127.0.0.1` during local development. Binding `0.0.0.0` exposes the server on network interfaces and must be a deliberate deployment decision.
+
+For Qwen Code, Streamable HTTP configuration uses `httpUrl`:
+
+```json
+{
+  "mcpServers": {
+    "category-catalog": {
+      "httpUrl": "http://127.0.0.1:8000/mcp"
+    }
+  }
+}
+```
+
+After restarting or reloading Qwen Code, check its MCP status and call `list_trees` and `get_subtree` as smoke tests. Qwen Code will currently negotiate an older MCP era with the FastMCP 4 server. That is expected; do not attempt to solve it by changing the server back to FastMCP 3.
 
 ### 13.3 ASGI for production control
 
@@ -1054,20 +1188,17 @@ If `uvicorn` is not already a transitive, pinned dependency you intentionally re
 
 ### 13.6 Multiple workers and horizontal scaling
 
-FastMCP 3’s HTTP transport can maintain in-memory sessions. Multiple workers or replicas require one of these designs:
+Modern `2026-07-28` requests are sessionless: every request contains the protocol information required to route and handle it, so ordinary load balancing does not need connection affinity. Explicit application state must still use a shared store if it needs to survive process or replica changes.
 
-- sticky routing to the process holding the session;
-- a supported shared state/event store;
-- stateless HTTP mode when your feature set permits it;
-- FastMCP 4’s newer sessionless protocol design after it becomes suitable for your production environment.
+Older clients can negotiate the handshake-era protocol and may still depend on transport sessions or backchannel behavior. You therefore need to test scaling with every client era you support.
 
-For a stateless-compatible server, construct the app explicitly:
+For a server such as the read-only category catalog that does not depend on connection state, you can also enable stateless HTTP explicitly:
 
 ```python
 app = mcp.http_app(stateless_http=True)
 ```
 
-Do not add `--workers 4` merely because it looks production-like. First verify your transport mode, auth flow, elicitation/progress requirements, state storage, and client compatibility under load balancing.
+The same option is available when calling `mcp.run(transport="http", stateless_http=True)`. Do not add `--workers 4` merely because it looks production-like. First verify protocol negotiation, authentication, progress, interaction style, state storage, and client compatibility under load balancing. In particular, run a real Qwen Code smoke test because it currently uses the older compatibility path.
 
 ## 14. Authentication and authorization
 
@@ -1297,9 +1428,46 @@ Do not expose database offsets as opaque protocol cursors if records can change 
 - Make long loops cancellation-aware.
 - Use a background-job pattern for work that exceeds normal request deadlines.
 
-A long-running tool can return a job ID and expose `get_job_status(job_id)` rather than holding an HTTP request for minutes. Background-task protocol support differs across FastMCP/protocol versions and clients, so test compatibility before relying on it.
+A portable long-running tool can return an application job ID and expose `get_job_status(job_id)` rather than holding an HTTP request for minutes. That design works even when the MCP client does not support the tasks extension.
 
-### 17.3 Logging
+### 17.3 FastMCP 4 background tasks extension
+
+In FastMCP 4, protocol-level tasks are no longer part of core MCP. They use the `io.modelcontextprotocol/tasks` extension and a separate package. Add it only if every required client supports the extension:
+
+```toml
+[project]
+dependencies = [
+    "fastmcp[tasks]==4.0.0b3",
+]
+
+[tool.uv]
+constraint-dependencies = [
+    "fastmcp-slim==4.0.0b3",
+    "fastmcp-tasks==4.0.0b3",
+]
+```
+
+Register the extension before declaring task-enabled tools:
+
+```python
+from fastmcp import FastMCP
+from fastmcp_tasks import TasksExtension
+
+mcp = FastMCP("Category Catalog")
+mcp.add_extension(TasksExtension())
+
+
+@mcp.tool(task=True)
+async def rebuild_search_index(tree_id: str) -> dict[str, str]:
+    # Long-running work here.
+    return {"tree_id": tree_id, "status": "complete"}
+```
+
+Without extension registration, a `task=True` tool causes a startup error. Tasks apply to tools, not resources or prompts, and are available only when a modern client negotiates the extension.
+
+Qwen Code does not currently support this modern extension. For Qwen Code, keep the application-level job pattern: `start_rebuild(...)` returns a job ID and `get_rebuild_status(job_id)` polls it.
+
+### 17.4 Logging
 
 Log structured server-side events with fields such as:
 
@@ -1314,7 +1482,7 @@ Log structured server-side events with fields such as:
 
 Use MCP context logging for messages useful to the interactive client. Use normal application logging for operations and diagnostics. They serve different audiences.
 
-### 17.4 Metrics and traces
+### 17.5 Metrics and traces
 
 Useful metrics include:
 
@@ -1329,7 +1497,7 @@ Useful metrics include:
 
 Trace the MCP request through the service/repository and downstream API or database. Redact tool arguments and results by default; opt in to safe fields rather than capturing entire payloads.
 
-### 17.5 Cache deliberately
+### 17.6 Cache deliberately
 
 Small stable indexes such as the list of trees may be cached. User-specific category details may not be safely shareable between authorization contexts. Cache keys must include every dimension affecting authorization and output: tenant, subject/role when relevant, locale, backend version, filters, and resource ID.
 
@@ -1400,6 +1568,12 @@ def create_server(settings: Settings) -> FastMCP:
 | Unauthorized tool is hidden but callable | Visibility treated as security | Enforce component and backend authorization |
 | Users see internal stack details | Raw exception propagation | Log internally and enable error masking |
 | Works in Inspector but not target host | Different client feature support | Run client-specific integration tests |
+| uv cannot resolve FastMCP 4 | Transitive `fastmcp-slim` beta was not allowed | Add the exact `constraint-dependencies` pin shown in section 4 |
+| FastAPI and FastMCP pins conflict | Old FastAPI requires pre-1.0 Starlette | Upgrade FastAPI to a Starlette 1.x-compatible release |
+| Python attribute emits a deprecation warning | Code reads SDK v1 camelCase such as `mimeType` | Change it to snake_case such as `mime_type` and disable the bridge in CI |
+| `ctx.elicit()` fails only with a modern client | It requires the handshake backchannel | Use MRTR for compatible modern clients or a portable preview/apply flow |
+| Server refuses to start with `task=True` | Tasks extension is not installed or registered | Install `fastmcp[tasks]` and add `TasksExtension`, or remove `task=True` |
+| Qwen Code cannot use an interactive v4 feature | Qwen currently negotiates the older protocol era | Keep the required operation available through ordinary tools |
 
 ## 20. Definition of done
 
@@ -1441,6 +1615,9 @@ Before releasing, verify the following.
 - [ ] Schemas and permission-filtered catalogs are tested.
 - [ ] Inspector smoke tests pass.
 - [ ] Representative prompts pass in every supported host.
+- [ ] Both modern and handshake-era behavior is tested when both are supported.
+- [ ] Qwen Code discovers and calls the critical tools through its compatibility path.
+- [ ] Tests pass with `FASTMCP_MCP_CAMELCASE_COMPAT=false`.
 - [ ] Health/readiness checks and graceful shutdown work.
 - [ ] Metrics, structured logs, and traces are available.
 - [ ] Load tests cover expected concurrency and result sizes.
@@ -1462,7 +1639,7 @@ For a junior developer, build capability in this order:
 9. Add authentication and per-tool authorization.
 10. Deploy one replica behind TLS and add observability.
 11. Test concurrency, failure behavior, and real model choices.
-12. Only then consider providers, proxies, transforms, dynamic component catalogs, apps/UI, background tasks, or prerelease protocol features.
+12. Only then consider providers, proxies, transforms, dynamic component catalogs, MRTR, Apps/UI, session state, or background-task extensions.
 
 ## 22. Primary references
 
@@ -1470,12 +1647,16 @@ This guide was researched from first-party documentation and the maintained proj
 
 - [FastMCP documentation](https://gofastmcp.com/getting-started/welcome)
 - [FastMCP installation and versioning](https://gofastmcp.com/getting-started/installation)
+- [What’s New in FastMCP 4](https://gofastmcp.com/getting-started/whats-new)
+- [Upgrading from FastMCP 3](https://gofastmcp.com/getting-started/upgrading/from-fastmcp-3)
 - [FastMCP changelog](https://gofastmcp.com/changelog)
 - [FastMCP server](https://gofastmcp.com/servers/server)
 - [FastMCP tools](https://gofastmcp.com/servers/tools)
 - [FastMCP resources and templates](https://gofastmcp.com/servers/resources)
 - [FastMCP prompts](https://gofastmcp.com/servers/prompts)
 - [FastMCP context](https://gofastmcp.com/servers/context)
+- [FastMCP elicitation](https://gofastmcp.com/servers/elicitation)
+- [FastMCP background tasks](https://gofastmcp.com/servers/tasks)
 - [FastMCP testing](https://gofastmcp.com/servers/testing)
 - [FastMCP authentication](https://gofastmcp.com/servers/auth/authentication)
 - [FastMCP authorization](https://gofastmcp.com/servers/authorization)
@@ -1486,5 +1667,7 @@ This guide was researched from first-party documentation and the maintained proj
 - [MCP architecture](https://modelcontextprotocol.io/docs/2026-07-28/learn/architecture)
 - [MCP Inspector](https://modelcontextprotocol.io/docs/2026-07-28/tools/inspector)
 - [MCP security best practices](https://modelcontextprotocol.io/docs/2026-07-28/tutorials/security/security_best_practices)
+- [Qwen Code MCP server documentation](https://qwenlm.github.io/qwen-code-docs/en/developers/tools/mcp-server/)
+- [Qwen Code MCP 2026-07-28 support issue](https://github.com/QwenLM/qwen-code/issues/8968)
 
 Because both MCP and FastMCP evolve quickly, re-check the installation page, changelog, protocol specification, and client compatibility before starting a new production release.
